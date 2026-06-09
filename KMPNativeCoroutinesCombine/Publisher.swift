@@ -7,7 +7,15 @@
 
 import Combine
 import Dispatch
+import Foundation
 import KMPNativeCoroutinesCore
+
+enum NativeFlowPublisherDefaults {
+    static let deliveryQueue = DispatchQueue(
+        label: "com.rickclephas.kmpnativecoroutines.nativeflow",
+        qos: .userInitiated
+    )
+}
 
 /// Creates an `AnyPublisher` for the provided `NativeFlow`.
 /// - Parameter nativeFlow: The native flow to collect.
@@ -15,7 +23,19 @@ import KMPNativeCoroutinesCore
 public func createPublisher<Output, Failure: Error, Unit>(
     for nativeFlow: @escaping NativeFlow<Output, Failure, Unit>
 ) -> AnyPublisher<Output, Failure> {
-    return NativeFlowPublisher(nativeFlow: nativeFlow)
+    createPublisher(for: nativeFlow, deliveryQueue: NativeFlowPublisherDefaults.deliveryQueue)
+}
+
+/// Creates an `AnyPublisher` for the provided `NativeFlow`.
+/// - Parameters:
+///   - nativeFlow: The native flow to collect.
+///   - deliveryQueue: The serial queue on which values and completions are delivered to downstream subscribers.
+/// - Returns: A publisher that publishes the collected values.
+public func createPublisher<Output, Failure: Error, Unit>(
+    for nativeFlow: @escaping NativeFlow<Output, Failure, Unit>,
+    deliveryQueue: DispatchQueue
+) -> AnyPublisher<Output, Failure> {
+    NativeFlowPublisher(nativeFlow: nativeFlow, deliveryQueue: deliveryQueue)
         .eraseToAnyPublisher()
 }
 
@@ -25,7 +45,19 @@ public func createPublisher<Output, Failure: Error, Unit>(
 public func createPublisher<Unit, Failure: Error>(
     for nativeFlow: @escaping NativeFlow<Unit, Failure, Unit>
 ) -> AnyPublisher<Void, Failure> {
-    return NativeFlowPublisher(nativeFlow: nativeFlow)
+    createPublisher(for: nativeFlow, deliveryQueue: NativeFlowPublisherDefaults.deliveryQueue)
+}
+
+/// Creates an `AnyPublisher` for the provided `NativeFlow`.
+/// - Parameters:
+///   - nativeFlow: The native flow to collect.
+///   - deliveryQueue: The serial queue on which values and completions are delivered to downstream subscribers.
+/// - Returns: A publisher that publishes the collected values.
+public func createPublisher<Unit, Failure: Error>(
+    for nativeFlow: @escaping NativeFlow<Unit, Failure, Unit>,
+    deliveryQueue: DispatchQueue
+) -> AnyPublisher<Void, Failure> {
+    NativeFlowPublisher(nativeFlow: nativeFlow, deliveryQueue: deliveryQueue)
         .map { _ in }
         .eraseToAnyPublisher()
 }
@@ -36,9 +68,14 @@ internal struct NativeFlowPublisher<Output, Failure: Error, Unit>: Publisher {
     typealias Failure = Failure
     
     let nativeFlow: NativeFlow<Output, Failure, Unit>
+    let deliveryQueue: DispatchQueue
     
     func receive<S>(subscriber: S) where S : Subscriber, Failure == S.Failure, Output == S.Input {
-        let subscription = NativeFlowSubscription(nativeFlow: nativeFlow, subscriber: subscriber)
+        let subscription = NativeFlowSubscription(
+            nativeFlow: nativeFlow,
+            deliveryQueue: deliveryQueue,
+            subscriber: subscriber
+        )
         subscriber.receive(subscription: subscription)
     }
 }
@@ -47,6 +84,7 @@ internal final class NativeFlowSubscription<Output, Failure, Unit, S: Subscriber
 where S.Input == Output, S.Failure == Failure {
 
   private let lock = NSLock()
+  private let deliveryQueue: DispatchQueue
   private var nativeFlow: NativeFlow<Output, Failure, Unit>?
   private var nativeCancellable: NativeCancellable<Unit>?
   private var subscriber: S?
@@ -55,9 +93,53 @@ where S.Input == Output, S.Failure == Failure {
   private var finished = false
   private var cancelled = false
 
-  init(nativeFlow: @escaping NativeFlow<Output, Failure, Unit>, subscriber: S) {
+  init(
+    nativeFlow: @escaping NativeFlow<Output, Failure, Unit>,
+    deliveryQueue: DispatchQueue,
+    subscriber: S
+  ) {
     self.nativeFlow = nativeFlow
+    self.deliveryQueue = deliveryQueue
     self.subscriber = subscriber
+  }
+
+  private func deliverItem(_ item: Output, next: @escaping () -> Unit) {
+    deliveryQueue.async { [weak self] in
+      guard let self else { return }
+
+      let deliverTo: S?
+      self.lock.lock()
+      if self.cancelled || self.finished || self.subscriber == nil {
+        self.lock.unlock()
+        return
+      }
+      deliverTo = self.subscriber
+      self.lock.unlock()
+
+      let more = deliverTo?.receive(item) ?? .none
+
+      var callNext: (() -> Unit)?
+      self.lock.lock()
+      if !self.cancelled && !self.finished {
+        self.demand += more
+        if self.demand > .none {
+          callNext = next
+        } else {
+          self.pendingNext = next
+        }
+      }
+      self.lock.unlock()
+
+      if let callNext = callNext {
+        _ = callNext()
+      }
+    }
+  }
+
+  private func deliverCompletion(_ completion: Subscribers.Completion<Failure>, to subscriber: S) {
+    deliveryQueue.async {
+      subscriber.receive(completion: completion)
+    }
   }
 
   func request(_ newDemand: Subscribers.Demand) {
@@ -96,9 +178,6 @@ where S.Input == Output, S.Failure == Failure {
       { [weak self] item, next, unit in
         guard let self else { return unit }
 
-        var deliverTo: S?
-        var callNext: (() -> Unit)?
-
         self.lock.lock()
         if self.cancelled || self.finished || self.subscriber == nil {
           self.lock.unlock()
@@ -112,25 +191,10 @@ where S.Input == Output, S.Failure == Failure {
         }
 
         self.demand -= 1
-        deliverTo = self.subscriber
         self.lock.unlock()
 
-        let more = deliverTo?.receive(item) ?? .none
-
-        self.lock.lock()
-        self.demand += more
-        if self.demand > .none {
-          callNext = next
-        } else {
-          self.pendingNext = next
-        }
-        self.lock.unlock()
-
-        if let callNext = callNext {
-          return callNext()
-        } else {
-          return unit
-        }
+        self.deliverItem(item, next: next)
+        return unit
       }, { [weak self] maybeError, unit in
         guard let self else { return unit }
 
@@ -147,7 +211,7 @@ where S.Input == Output, S.Failure == Failure {
         self.lock.unlock()
 
         if let sub = toNotify, let completion = finishWith {
-          sub.receive(completion: completion)
+          self.deliverCompletion(completion, to: sub)
         }
         return unit
       }, { [weak self] cancellationError, unit in
@@ -164,7 +228,7 @@ where S.Input == Output, S.Failure == Failure {
         self.lock.unlock()
 
         if let sub = toNotify {
-          sub.receive(completion: .failure(cancellationError))
+          self.deliverCompletion(.failure(cancellationError), to: sub)
         }
         return unit
       }

@@ -60,7 +60,7 @@ class PublisherTests: XCTestCase {
             completionCallback(error, ())
             return { }
         }
-        var completionCount = 0
+        let completionExpectation = expectation(description: "Waiting for completion")
         var valueCount = 0
         let cancellable = createPublisher(for: nativeFlow)
             .sink { completion in
@@ -69,12 +69,12 @@ class PublisherTests: XCTestCase {
                     return
                 }
                 XCTAssertIdentical(receivedError, error, "Received incorrect error")
-                completionCount += 1
+                completionExpectation.fulfill()
             } receiveValue: { _ in
                 valueCount += 1
             }
         _ = cancellable // This is just to remove the unused variable warning
-        XCTAssertEqual(completionCount, 1, "Completion closure should be called once")
+        wait(for: [completionExpectation], timeout: 4)
         XCTAssertEqual(valueCount, 0, "Value closure shouldn't be called")
     }
 }
