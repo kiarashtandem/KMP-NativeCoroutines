@@ -8,6 +8,7 @@
 import Combine
 import Dispatch
 import KMPNativeCoroutinesCore
+import Foundation
 
 /// Creates an `AnyPublisher` for the provided `NativeFlow`.
 /// - Parameter nativeFlow: The native flow to collect.
